@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "JOB_Search Local Clipper",
+  "version": "1.0.0",
+  "description": "Clip the active job description into the local JOB_Search collector.",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*"
+  ],
+  "action": {
+    "default_title": "Clip Job Description (Alt+Shift+J)"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+J"
+      },
+      "description": "Clip current job description"
+    }
+  }
+}
