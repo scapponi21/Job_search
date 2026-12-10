@@ -1,0 +1,186 @@
+"""Provider-agnostic structured JSON LLM client over httpx."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Protocol, TypeVar
+
+import httpx
+from pydantic import BaseModel
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class LLMClient(Protocol):
+    """Protocol for structured JSON LLM completions."""
+
+    model_name: str
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+    ) -> T:
+        """Send prompts and parse structured JSON into response_model."""
+        ...
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = raw_text.strip()
+    fence_match = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", cleaned, re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+    return cleaned
+
+
+_PLACEHOLDER_KEYS = {"...", "your-api-key", "YOUR_API_KEY", "sk-..."}
+_LOCAL_NO_AUTH_PROVIDERS = {"ollama", "openai_local"}
+
+
+class HttpLLMClient:
+    """HTTP JSON-mode client supporting OpenAI-compatible, Anthropic, and Gemini APIs."""
+
+    def __init__(
+        self,
+        provider: str,
+        model_name: str,
+        api_key: str,
+        base_url: str = "",
+        timeout_seconds: float = 180.0,
+        max_retries: int = 2,
+    ) -> None:
+        self.provider = provider.lower().strip()
+        self.model_name = model_name.strip()
+        cleaned = api_key.strip()
+        self.api_key = "" if (self.provider in _LOCAL_NO_AUTH_PROVIDERS and cleaned in _PLACEHOLDER_KEYS) else cleaned
+        self.base_url = base_url.strip().rstrip("/")
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+    ) -> T:
+        """Invoke the configured provider and validate output against response_model."""
+        if self.provider not in _LOCAL_NO_AUTH_PROVIDERS and (
+            not self.api_key or self.api_key in _PLACEHOLDER_KEYS
+        ):
+            raise ValueError(
+                f"Valid API key required for provider='{self.provider}' "
+                "(set JOB_SEARCH_LLM_API_KEY or a provider key in .env, or pass --dry-run)."
+            )
+
+        schema_json = json.dumps(response_model.model_json_schema(), indent=2)
+        enriched_system = (
+            f"{system_prompt}\n\n"
+            f"Return ONLY valid JSON conforming strictly to this JSON Schema:\n{schema_json}"
+        )
+
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                raw_text = self._dispatch(enriched_system, user_prompt)
+                cleaned = _strip_json_fences(raw_text)
+                return response_model.model_validate_json(cleaned)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status in {400, 401, 403, 404}:
+                    hint = ""
+                    if status == 401:
+                        hint = (
+                            f" Check that your API key matches provider='{self.provider}' "
+                            f"and model='{self.model_name}' (set JOB_SEARCH_LLM_PROVIDER accordingly)."
+                        )
+                    raise RuntimeError(
+                        f"LLM HTTP {status} from {self.provider} ({exc.request.url}).{hint}"
+                    ) from exc
+                last_err = exc
+                if attempt < self.max_retries:
+                    time.sleep(1.5 * (attempt + 1))
+            except httpx.ConnectError as exc:
+                raise RuntimeError(
+                    f"Could not connect to {self.provider} at {exc.request.url}. "
+                    "If using Ollama, verify it is installed and running (`ollama serve`), "
+                    "or switch JOB_SEARCH_LLM_PROVIDER to gemini/openai/anthropic with an API key."
+                ) from exc
+            except (httpx.HTTPError, ValueError) as exc:
+                last_err = exc
+                if attempt < self.max_retries:
+                    time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(f"LLM completion failed after retries: {last_err}") from last_err
+
+    def _dispatch(self, system_prompt: str, user_prompt: str) -> str:
+        if self.provider in {"openai", "openai_local", "openrouter", "ollama"}:
+            base = self.base_url or (
+                "http://127.0.0.1:11434/v1"
+                if self.provider == "ollama"
+                else "https://api.openai.com/v1"
+            )
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            body = {
+                "model": self.model_name,
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            resp = httpx.post(
+                f"{base}/chat/completions",
+                headers=headers,
+                json=body,
+                timeout=self.timeout_seconds,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return str(data["choices"][0]["message"]["content"])
+
+        if self.provider == "gemini":
+            base = self.base_url or "https://generativelanguage.googleapis.com/v1beta"
+            url = f"{base}/models/{self.model_name}:generateContent?key={self.api_key}"
+            body = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "responseMimeType": "application/json",
+                },
+            }
+            resp = httpx.post(url, json=body, timeout=self.timeout_seconds)
+            resp.raise_for_status()
+            data = resp.json()
+            return str(data["candidates"][0]["content"]["parts"][0]["text"])
+
+        if self.provider == "anthropic":
+            base = self.base_url or "https://api.anthropic.com/v1"
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": self.api_key,
+                "anthropic-version": "2023-06-01",
+            }
+            body = {
+                "model": self.model_name,
+                "max_tokens": 4096,
+                "temperature": 0.1,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            resp = httpx.post(
+                f"{base}/messages",
+                headers=headers,
+                json=body,
+                timeout=self.timeout_seconds,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return str(data["content"][0]["text"])
+
+        raise ValueError(f"Unsupported LLM provider: {self.provider}")
