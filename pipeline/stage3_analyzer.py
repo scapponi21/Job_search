@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
 
 from pipeline.llm_client import LLMClient
 from pipeline.schemas import JobAnalysisResult, JobRow, ReferenceBundle, RequirementItem
@@ -13,8 +15,33 @@ class _LLMStage3Payload(BaseModel):
     target_sector: str
     role_summary: str
     parts_a_to_c_markdown: str
-    requirements: list[RequirementItem] = Field(..., min_length=1)
     part_e_and_conclusions_markdown: str
+    requirements: list[RequirementItem] = Field(..., min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_field_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "parts_a_to_c_markdown" not in out:
+            for alias in ("parts_a_to_c", "parts_a_c_markdown", "parts_a_to_c_md"):
+                if alias in out:
+                    out["parts_a_to_c_markdown"] = out[alias]
+                    break
+        if "part_e_and_conclusions_markdown" not in out:
+            for alias in (
+                "part_e_and_conclusions",
+                "part_e_markdown",
+                "part_e",
+                "conclusions_markdown",
+                "key_conclusions_markdown",
+                "key_conclusions",
+            ):
+                if alias in out:
+                    out["part_e_and_conclusions_markdown"] = out[alias]
+                    break
+        return out
 
 
 # Token-efficient compromise preserving all 8 subsections, rules, and 10-column Part D
@@ -29,7 +56,7 @@ General rules:
 - Do not treat every mentioned tool/desirable skill as essential; prioritise by role centrality, not keyword frequency.
 - If information is missing or vague, state that it is missing.
 
-Return structured JSON with:
+Return structured JSON with ALL 5 required top-level keys (`target_sector`, `role_summary`, `parts_a_to_c_markdown`, `part_e_and_conclusions_markdown`, `requirements`):
 1. `target_sector`: Closest sector from the provided list (or "Other").
 2. `role_summary`: Concise executive interpretation (2–3 sentences) of what the role actually exists to deliver.
 3. `parts_a_to_c_markdown`: Markdown covering:
@@ -42,7 +69,11 @@ Return structured JSON with:
    - **PART C — Professional Expectations and Context**
      - *5. Autonomy, responsibility and professional maturity*: independence, problem ambiguity, leadership/mentoring, stakeholder interaction (assessed from evidence, not title alone).
      - *6. Business and organisational context*: sector, users/stakeholders, research vs. product vs. operational focus, regulatory/operational constraints.
-4. `requirements`: **PART D — Consolidated Requirements Matrix (`R01..Rn`)** as typed items (rendered into Markdown automatically downstream):
+4. `part_e_and_conclusions_markdown`: Markdown covering:
+   - **PART E — Critical Interpretation**
+     - *8. Uncertainties, ambiguities and missing information*: vague requirements, uncontextualised tools, seniority discrepancies, missing info, plus 3–5 targeted questions for the recruiter/hiring manager.
+   - **Key Conclusions**: 5–8 central capabilities, core methodological knowledge, expected autonomy, main problems to solve, and top uncertainties.
+5. `requirements`: **PART D — Consolidated Requirements Matrix (`R01..Rn`)** as typed items (rendered into Markdown automatically downstream):
    - `req_id` (`R01`, `R02`, ...)
    - `requirement_text`: concise description
    - `category`: `"Technical" | "Methodological" | "Analytical" | "Professional" | "Domain-specific"`
@@ -54,10 +85,6 @@ Return structured JSON with:
    - `expected_application`: what the candidate would actually do with this capability
    - `confidence`: `"High" | "Medium" | "Low"`
    - `explicit_tools`: concrete tools/languages/platforms named in this requirement (empty list if none)
-5. `part_e_and_conclusions_markdown`: Markdown covering:
-   - **PART E — Critical Interpretation**
-     - *8. Uncertainties, ambiguities and missing information*: vague requirements, uncontextualised tools, seniority discrepancies, missing info, plus 3–5 targeted questions for the recruiter/hiring manager.
-   - **Key Conclusions**: 5–8 central capabilities, core methodological knowledge, expected autonomy, main problems to solve, and top uncertainties.
 """
 
 

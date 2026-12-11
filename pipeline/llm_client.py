@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import httpx
 from pydantic import BaseModel
@@ -30,9 +30,14 @@ class LLMClient(Protocol):
 
 def _strip_json_fences(raw_text: str) -> str:
     cleaned = raw_text.strip()
-    fence_match = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", cleaned, re.DOTALL | re.IGNORECASE)
+    fence_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", cleaned, re.DOTALL | re.IGNORECASE)
     if fence_match:
         return fence_match.group(1).strip()
+    if cleaned and cleaned[0] not in "{[":
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return cleaned[start : end + 1].strip()
     return cleaned
 
 
@@ -75,16 +80,19 @@ class HttpLLMClient:
                 "(set JOB_SEARCH_LLM_API_KEY or a provider key in .env, or pass --dry-run)."
             )
 
-        schema_json = json.dumps(response_model.model_json_schema(), indent=2)
+        schema_dict = response_model.model_json_schema()
+        schema_json = json.dumps(schema_dict, indent=2)
         enriched_system = (
             f"{system_prompt}\n\n"
             f"Return ONLY valid JSON conforming strictly to this JSON Schema:\n{schema_json}"
         )
 
+        messages: list[dict[str, str]] = [{"role": "user", "content": user_prompt}]
         last_err: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            raw_text = ""
             try:
-                raw_text = self._dispatch(enriched_system, user_prompt)
+                raw_text = self._dispatch(enriched_system, messages, response_schema=schema_dict)
                 cleaned = _strip_json_fences(raw_text)
                 return response_model.model_validate_json(cleaned)
             except httpx.HTTPStatusError as exc:
@@ -108,19 +116,66 @@ class HttpLLMClient:
                     "If using Ollama, verify it is installed and running (`ollama serve`), "
                     "or switch JOB_SEARCH_LLM_PROVIDER to gemini/openai/anthropic with an API key."
                 ) from exc
-            except (httpx.HTTPError, ValueError) as exc:
+            except ValueError as exc:
+                last_err = exc
+                if attempt < self.max_retries:
+                    repair_prompt = (
+                        f"Your previous JSON output failed schema validation with error:\n{exc}\n\n"
+                        "Return ONLY a complete, valid JSON object containing ALL required fields "
+                        "conforming strictly to the JSON Schema."
+                    )
+                    messages = [
+                        {"role": "user", "content": user_prompt},
+                        {"role": "assistant", "content": raw_text[:12000]},
+                        {"role": "user", "content": repair_prompt},
+                    ]
+            except httpx.HTTPError as exc:
                 last_err = exc
                 if attempt < self.max_retries:
                     time.sleep(1.5 * (attempt + 1))
         raise RuntimeError(f"LLM completion failed after retries: {last_err}") from last_err
 
-    def _dispatch(self, system_prompt: str, user_prompt: str) -> str:
-        if self.provider in {"openai", "openai_local", "openrouter", "ollama"}:
-            base = self.base_url or (
-                "http://127.0.0.1:11434/v1"
-                if self.provider == "ollama"
-                else "https://api.openai.com/v1"
+    def _dispatch(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        response_schema: dict[str, Any] | None = None,
+    ) -> str:
+        if self.provider == "ollama":
+            base = re.sub(r"/v1/?$", "", self.base_url) if self.base_url else "http://127.0.0.1:11434"
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            body: dict[str, Any] = {
+                "model": self.model_name,
+                "stream": False,
+                "format": response_schema if response_schema is not None else "json",
+                "options": {
+                    "temperature": 0.1,
+                    "num_ctx": 16384,
+                },
+                "messages": [{"role": "system", "content": system_prompt}, *messages],
+            }
+            resp = httpx.post(
+                f"{base}/api/chat",
+                headers=headers,
+                json=body,
+                timeout=self.timeout_seconds,
             )
+            if resp.status_code == 400 and response_schema is not None:
+                fallback_body = {**body, "format": "json"}
+                resp = httpx.post(
+                    f"{base}/api/chat",
+                    headers=headers,
+                    json=fallback_body,
+                    timeout=self.timeout_seconds,
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            return str(data["message"]["content"])
+
+        if self.provider in {"openai", "openai_local", "openrouter"}:
+            base = self.base_url or "https://api.openai.com/v1"
             headers = {"Content-Type": "application/json"}
             if self.api_key:
                 headers["Authorization"] = f"Bearer {self.api_key}"
@@ -128,10 +183,7 @@ class HttpLLMClient:
                 "model": self.model_name,
                 "temperature": 0.1,
                 "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                "messages": [{"role": "system", "content": system_prompt}, *messages],
             }
             resp = httpx.post(
                 f"{base}/chat/completions",
@@ -146,9 +198,16 @@ class HttpLLMClient:
         if self.provider == "gemini":
             base = self.base_url or "https://generativelanguage.googleapis.com/v1beta"
             url = f"{base}/models/{self.model_name}:generateContent?key={self.api_key}"
+            contents = [
+                {
+                    "role": "model" if msg["role"] == "assistant" else "user",
+                    "parts": [{"text": msg["content"]}],
+                }
+                for msg in messages
+            ]
             body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "contents": contents,
                 "generationConfig": {
                     "temperature": 0.1,
                     "responseMimeType": "application/json",
@@ -168,10 +227,10 @@ class HttpLLMClient:
             }
             body = {
                 "model": self.model_name,
-                "max_tokens": 4096,
+                "max_tokens": 8192,
                 "temperature": 0.1,
                 "system": system_prompt,
-                "messages": [{"role": "user", "content": user_prompt}],
+                "messages": messages,
             }
             resp = httpx.post(
                 f"{base}/messages",

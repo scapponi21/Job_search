@@ -265,3 +265,92 @@ def test_config_falls_back_to_provider_env_key(monkeypatch: pytest.MonkeyPatch) 
     settings = get_pipeline_settings()
     assert settings.llm_provider == "gemini"
     assert settings.llm_api_key == "gem-test-123"
+
+
+def test_http_llm_client_retries_with_validation_feedback_and_ollama_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    recorded_bodies: list[dict] = []  # type: ignore[type-arg]
+    recorded_urls: list[str] = []
+
+    def fake_post(url: str, **kwargs):  # type: ignore[no-untyped-def]
+        recorded_urls.append(url)
+        body = kwargs["json"]
+        recorded_bodies.append(body)
+        req = httpx.Request("POST", url)
+        # First call: simulate Ollama rejecting complex schema format (400),
+        # second call: fallback format="json" returns missing part_e_and_conclusions_markdown,
+        # third call: corrective retry returns complete valid JSON wrapped in prose + fences.
+        if len(recorded_bodies) == 1:
+            return httpx.Response(400, request=req)
+        if len(recorded_bodies) == 2:
+            incomplete = {
+                "target_sector": "Other",
+                "role_summary": "Summary",
+                "parts_a_to_c_markdown": "Parts A-C",
+                "requirements": [
+                    {
+                        "req_id": "R01",
+                        "requirement_text": "Python programming",
+                        "category": "Technical",
+                        "priority": "Essential",
+                    }
+                ],
+            }
+            return httpx.Response(200, request=req, json={"message": {"content": json.dumps(incomplete)}})
+        complete = {
+            "target_sector": "Other",
+            "role_summary": "Summary",
+            "parts_a_to_c_markdown": "Parts A-C",
+            "part_e_and_conclusions_markdown": "Part E and conclusions",
+            "requirements": [
+                {
+                    "req_id": "R01",
+                    "requirement_text": "Python programming",
+                    "category": "Technical",
+                    "priority": "Essential",
+                }
+            ],
+        }
+        wrapped = f"Here is the corrected JSON:\n```json\n{json.dumps(complete)}\n```"
+        return httpx.Response(200, request=req, json={"message": {"content": wrapped}})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    client = HttpLLMClient(
+        provider="ollama",
+        model_name="qwen2.5:7b-instruct",
+        api_key="",
+        base_url="http://127.0.0.1:11434/v1",
+        max_retries=2,
+    )
+    payload = client.complete_json("sys", "usr", _LLMStage3Payload)
+    assert payload.part_e_and_conclusions_markdown == "Part E and conclusions"
+    assert all(u == "http://127.0.0.1:11434/api/chat" for u in recorded_urls)
+    assert isinstance(recorded_bodies[0]["format"], dict)
+    assert recorded_bodies[0]["options"]["num_ctx"] == 16384
+    assert recorded_bodies[1]["format"] == "json"
+    # Third request includes corrective validation error feedback
+    assert len(recorded_bodies[2]["messages"]) == 4
+    assert "part_e_and_conclusions_markdown" in recorded_bodies[2]["messages"][3]["content"]
+
+
+def test_stage3_payload_normalizes_part_e_alias() -> None:
+    payload = _LLMStage3Payload.model_validate(
+        {
+            "target_sector": "Other",
+            "role_summary": "Summary",
+            "parts_a_to_c_markdown": "Parts A-C",
+            "part_e_markdown": "Part E via alias",
+            "requirements": [
+                {
+                    "req_id": "R01",
+                    "requirement_text": "Python programming",
+                    "category": "Technical",
+                    "priority": "Essential",
+                }
+            ],
+        }
+    )
+    assert payload.part_e_and_conclusions_markdown == "Part E via alias"
