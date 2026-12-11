@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from pipeline.config import PipelineSettings, get_pipeline_settings
@@ -31,6 +32,10 @@ def _make_llm_client(settings: PipelineSettings, dry_run: bool) -> HttpLLMClient
         model_name=settings.llm_model,
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url,
+        timeout_seconds=settings.llm_timeout_seconds,
+        temperature=settings.llm_temperature,
+        num_ctx=settings.llm_num_ctx,
+        num_predict=settings.llm_num_predict,
     )
 
 
@@ -139,9 +144,53 @@ def main(argv: list[str] | None = None) -> int:
                 action="store_true",
                 help="Dump exact prompts/join context to data/reports/prompts without calling an LLM",
             )
+            p.add_argument(
+                "--temperature",
+                type=float,
+                default=None,
+                help="Override LLM sampling temperature (default: JOB_SEARCH_LLM_TEMPERATURE or 0.1)",
+            )
+            p.add_argument(
+                "--num-ctx",
+                type=int,
+                default=None,
+                help="Override Ollama context window tokens (default: JOB_SEARCH_LLM_NUM_CTX or 16384)",
+            )
+            p.add_argument(
+                "--num-predict",
+                type=int,
+                default=None,
+                help="Override Ollama max generated tokens (default: JOB_SEARCH_LLM_NUM_PREDICT or unlimited)",
+            )
+            p.add_argument(
+                "--timeout",
+                type=float,
+                default=None,
+                help="Override LLM HTTP request timeout in seconds (default: JOB_SEARCH_LLM_TIMEOUT_SECONDS or 180.0)",
+            )
 
     args = parser.parse_args(argv)
     settings = get_pipeline_settings()
+    cli_overrides: dict[str, object] = {}
+    if getattr(args, "temperature", None) is not None:
+        if args.temperature < 0.0:
+            parser.error("--temperature must be >= 0.0")
+        cli_overrides["llm_temperature"] = args.temperature
+    if getattr(args, "num_ctx", None) is not None:
+        if args.num_ctx <= 0:
+            parser.error("--num-ctx must be > 0")
+        cli_overrides["llm_num_ctx"] = args.num_ctx
+    if getattr(args, "num_predict", None) is not None:
+        if args.num_predict <= 0:
+            parser.error("--num-predict must be > 0")
+        cli_overrides["llm_num_predict"] = args.num_predict
+    if getattr(args, "timeout", None) is not None:
+        if args.timeout <= 0.0:
+            parser.error("--timeout must be > 0")
+        cli_overrides["llm_timeout_seconds"] = args.timeout
+    if cli_overrides:
+        settings = replace(settings, **cli_overrides)  # type: ignore[arg-type]
+
     store = PipelineStore(settings.pipeline_db_path)
 
     try:

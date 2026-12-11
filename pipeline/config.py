@@ -20,6 +20,10 @@ class PipelineSettings:
     llm_model: str = "gpt-4o-mini"
     llm_api_key: str = ""
     llm_base_url: str = ""
+    llm_temperature: float = 0.1
+    llm_num_ctx: int = 16384
+    llm_num_predict: int | None = None
+    llm_timeout_seconds: float = 180.0
     min_word_count: int = 100
     chunk_words: int = 130
     chunk_overlap: int = 30
@@ -77,6 +81,8 @@ def get_pipeline_settings(
                 api_key = candidate
                 break
 
+    raw_num_predict = os.environ.get("JOB_SEARCH_LLM_NUM_PREDICT", "").strip()
+
     return PipelineSettings(
         data_dir=resolved_data,
         reference_dir=resolved_ref,
@@ -85,5 +91,9 @@ def get_pipeline_settings(
         llm_model=os.environ.get("JOB_SEARCH_LLM_MODEL", "gpt-4o-mini"),
         llm_api_key=api_key,
         llm_base_url=os.environ.get("JOB_SEARCH_LLM_BASE_URL", ""),
+        llm_temperature=float(os.environ.get("JOB_SEARCH_LLM_TEMPERATURE", "0.1")),
+        llm_num_ctx=int(os.environ.get("JOB_SEARCH_LLM_NUM_CTX", "16384")),
+        llm_num_predict=int(raw_num_predict) if raw_num_predict else None,
+        llm_timeout_seconds=float(os.environ.get("JOB_SEARCH_LLM_TIMEOUT_SECONDS", "180.0")),
         min_word_count=int(os.environ.get("JOB_SEARCH_MIN_WORD_COUNT", "100")),
     )

@@ -56,6 +56,9 @@ class HttpLLMClient:
         base_url: str = "",
         timeout_seconds: float = 180.0,
         max_retries: int = 2,
+        temperature: float = 0.1,
+        num_ctx: int = 16384,
+        num_predict: int | None = None,
     ) -> None:
         self.provider = provider.lower().strip()
         self.model_name = model_name.strip()
@@ -64,6 +67,9 @@ class HttpLLMClient:
         self.base_url = base_url.strip().rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
+        self.temperature = temperature
+        self.num_ctx = num_ctx
+        self.num_predict = num_predict
 
     def complete_json(
         self,
@@ -146,14 +152,17 @@ class HttpLLMClient:
             headers = {"Content-Type": "application/json"}
             if self.api_key:
                 headers["Authorization"] = f"Bearer {self.api_key}"
+            options: dict[str, Any] = {
+                "temperature": self.temperature,
+                "num_ctx": self.num_ctx,
+            }
+            if self.num_predict is not None:
+                options["num_predict"] = self.num_predict
             body: dict[str, Any] = {
                 "model": self.model_name,
                 "stream": False,
                 "format": response_schema if response_schema is not None else "json",
-                "options": {
-                    "temperature": 0.1,
-                    "num_ctx": 16384,
-                },
+                "options": options,
                 "messages": [{"role": "system", "content": system_prompt}, *messages],
             }
             resp = httpx.post(
@@ -181,7 +190,7 @@ class HttpLLMClient:
                 headers["Authorization"] = f"Bearer {self.api_key}"
             body = {
                 "model": self.model_name,
-                "temperature": 0.1,
+                "temperature": self.temperature,
                 "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": system_prompt}, *messages],
             }
@@ -209,7 +218,7 @@ class HttpLLMClient:
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": contents,
                 "generationConfig": {
-                    "temperature": 0.1,
+                    "temperature": self.temperature,
                     "responseMimeType": "application/json",
                 },
             }
@@ -228,7 +237,7 @@ class HttpLLMClient:
             body = {
                 "model": self.model_name,
                 "max_tokens": 8192,
-                "temperature": 0.1,
+                "temperature": self.temperature,
                 "system": system_prompt,
                 "messages": messages,
             }

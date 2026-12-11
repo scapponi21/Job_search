@@ -19,6 +19,7 @@ from pipeline.schemas import (
     LLMStage4Payload,
     MappedRequirementOutput,
     RequirementItem,
+    Stage2Score,
 )
 from pipeline.stage3_analyzer import Stage3Analyzer, _LLMStage3Payload
 from pipeline.stage4_mapper import Stage4Mapper
@@ -354,3 +355,78 @@ def test_stage3_payload_normalizes_part_e_alias() -> None:
         }
     )
     assert payload.part_e_and_conclusions_markdown == "Part E via alias"
+
+
+def test_config_and_cli_override_llm_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from pipeline.cli import _make_llm_client, main as cli_main
+
+    monkeypatch.setenv("JOB_SEARCH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("JOB_SEARCH_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("JOB_SEARCH_LLM_MODEL", "qwen2.5:7b-instruct")
+    monkeypatch.setenv("JOB_SEARCH_LLM_TEMPERATURE", "0.25")
+    monkeypatch.setenv("JOB_SEARCH_LLM_NUM_CTX", "24576")
+    monkeypatch.setenv("JOB_SEARCH_LLM_NUM_PREDICT", "4096")
+    monkeypatch.setenv("JOB_SEARCH_LLM_TIMEOUT_SECONDS", "240")
+
+    settings = get_pipeline_settings()
+    assert settings.llm_temperature == 0.25
+    assert settings.llm_num_ctx == 24576
+    assert settings.llm_num_predict == 4096
+    assert settings.llm_timeout_seconds == 240.0
+
+    client = _make_llm_client(settings, dry_run=False)
+    assert client is not None
+    assert client.temperature == 0.25
+    assert client.num_ctx == 24576
+    assert client.num_predict == 4096
+    assert client.timeout_seconds == 240.0
+
+    # Verify CLI flags override environment defaults and reach _make_llm_client
+    captured: dict[str, object] = {}
+    sample_job = _sample_job()
+    sample_score = Stage2Score(
+        job_key=sample_job.job_key,
+        jd_hash=sample_job.jd_hash,
+        title=sample_job.title,
+        company=sample_job.company,
+        gate_status="PASS",
+        final_score=0.9,
+        scored_at=datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+
+    def fake_make_llm_client(cfg, dry_run: bool):  # type: ignore[no-untyped-def]
+        captured["temperature"] = cfg.llm_temperature
+        captured["num_ctx"] = cfg.llm_num_ctx
+        captured["num_predict"] = cfg.llm_num_predict
+        captured["timeout"] = cfg.llm_timeout_seconds
+        return None
+
+    monkeypatch.setattr("pipeline.cli._make_llm_client", fake_make_llm_client)
+    monkeypatch.setattr("pipeline.cli.run_stage2", lambda *a, **kw: [sample_score])
+    monkeypatch.setattr("pipeline.cli.load_jobs_from_parquet", lambda *a, **kw: [sample_job])
+
+    rc = cli_main(
+        [
+            "analyze",
+            "--dry-run",
+            "--top",
+            "3",
+            "--temperature",
+            "0.15",
+            "--num-ctx",
+            "32768",
+            "--num-predict",
+            "2048",
+            "--timeout",
+            "90",
+        ]
+    )
+    assert rc == 0
+    assert captured == {
+        "temperature": 0.15,
+        "num_ctx": 32768,
+        "num_predict": 2048,
+        "timeout": 90.0,
+    }

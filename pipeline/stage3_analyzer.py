@@ -58,7 +58,7 @@ General rules:
 
 Return structured JSON with ALL 5 required top-level keys (`target_sector`, `role_summary`, `parts_a_to_c_markdown`, `part_e_and_conclusions_markdown`, `requirements`):
 1. `target_sector`: Closest sector from the provided list (or "Other").
-2. `role_summary`: Concise executive interpretation (2–3 sentences) of what the role actually exists to deliver.
+2. `role_summary`: Executive interpretation of what the role actually exists to deliver.
 3. `parts_a_to_c_markdown`: Markdown covering:
    - **PART A — Understanding the Employer's Actual Needs**
      - *1. Employer's underlying needs and objectives*: problems to solve, business/scientific drivers, explicit vs. inferred goals.
@@ -75,7 +75,7 @@ Return structured JSON with ALL 5 required top-level keys (`target_sector`, `rol
    - **Key Conclusions**: 5–8 central capabilities, core methodological knowledge, expected autonomy, main problems to solve, and top uncertainties.
 5. `requirements`: **PART D — Consolidated Requirements Matrix (`R01..Rn`)** as typed items (rendered into Markdown automatically downstream):
    - `req_id` (`R01`, `R02`, ...)
-   - `requirement_text`: concise description
+   - `requirement_text`: clear, specific description
    - `category`: `"Technical" | "Methodological" | "Analytical" | "Professional" | "Domain-specific"`
    - `employer_need_addressed`: problem/objective supported
    - `evidence_in_jd`: supporting phrase/responsibility from the JD
