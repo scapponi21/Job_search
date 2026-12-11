@@ -12,6 +12,7 @@ from pipeline.embedder import FastEmbedBGE
 from pipeline.llm_client import HttpLLMClient
 from pipeline.reference_loader import load_reference_bundle
 from pipeline.schemas import JobRow, Stage2Score
+from pipeline.stage2_biencoder import BiEncoderStage2Scorer
 from pipeline.stage2_scorer import Stage2Scorer
 from pipeline.stage3_analyzer import Stage3Analyzer
 from pipeline.stage4_mapper import Stage4Mapper, select_projects_for_sector
@@ -37,6 +38,7 @@ def run_stage2(
     settings: PipelineSettings,
     store: PipelineStore,
     force: bool = False,
+    scorer_mode: str = "rules",
 ) -> list[Stage2Score]:
     """Score all new or changed jobs from data/jobs.parquet."""
     ref = load_reference_bundle(settings.evidence_xlsx_path, settings.ground_truth_md_path)
@@ -51,18 +53,25 @@ def run_stage2(
     if to_score:
         t0 = time.perf_counter()
         embedder = FastEmbedBGE(model_name=settings.bge_model)
-        scorer = Stage2Scorer(
-            reference=ref,
-            embedder=embedder,
-            min_word_count=settings.min_word_count,
-            chunk_words=settings.chunk_words,
-            chunk_overlap=settings.chunk_overlap,
-        )
+        if scorer_mode == "biencoder":
+            scorer: Stage2Scorer | BiEncoderStage2Scorer = BiEncoderStage2Scorer(
+                reference=ref,
+                embedder=embedder,
+                min_word_count=settings.min_word_count,
+            )
+        else:
+            scorer = Stage2Scorer(
+                reference=ref,
+                embedder=embedder,
+                min_word_count=settings.min_word_count,
+                chunk_words=settings.chunk_words,
+                chunk_overlap=settings.chunk_overlap,
+            )
         new_scores = scorer.score_batch(to_score)
         for s in new_scores:
             store.save_score(s)
         elapsed = time.perf_counter() - t0
-        print(f"Scored {len(new_scores)} job(s) locally in {elapsed:.2f}s.")
+        print(f"Scored {len(new_scores)} job(s) locally ({scorer_mode}) in {elapsed:.2f}s.")
     else:
         print("All jobs in Parquet are already scored for their current content.")
 
@@ -118,6 +127,12 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--top", type=int, default=5, help="Top-N passing jobs for Stages 3–4")
         p.add_argument("--job-key", type=str, default=None, help="Target a specific job_key")
         p.add_argument("--force", action="store_true", help="Recompute even if cached")
+        p.add_argument(
+            "--scorer",
+            choices=("rules", "biencoder"),
+            default="rules",
+            help="Stage 2 scoring strategy: 'rules' (regex+BGE) or 'biencoder' (pure BGE)",
+        )
         if cmd in {"analyze", "map", "run"}:
             p.add_argument(
                 "--dry-run",
@@ -131,12 +146,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "score":
-            scores = run_stage2(settings, store, force=args.force)
+            scores = run_stage2(settings, store, force=args.force, scorer_mode=args.scorer)
             _print_scores(scores)
             return 0
 
         # Ensure Stage 2 has scored current Parquet entries
-        scores = run_stage2(settings, store, force=args.force if args.command == "run" else False)
+        scores = run_stage2(
+            settings,
+            store,
+            force=args.force if args.command == "run" else False,
+            scorer_mode=args.scorer,
+        )
         if args.command == "run":
             _print_scores(scores)
 

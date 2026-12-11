@@ -7,6 +7,7 @@ pydantic>=2.0.0,<3.0.0
 # Stages 2–4 pipeline dependencies (CPU BGE embeddings + Excel Evidence DB)
 openpyxl>=3.1.0,<4.0.0
 fastembed>=0.4.0,<1.0.0
+pandas>=2.2.3,<4.0.0
 
 # Development and testing dependencies
 pytest>=8.0.0,<9.0.0
