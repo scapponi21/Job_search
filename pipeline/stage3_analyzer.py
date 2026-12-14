@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -11,12 +12,32 @@ from pipeline.schemas import JobAnalysisResult, JobRow, ReferenceBundle, Require
 from pipeline.store import PipelineStore
 
 
+class _LLMRequirementItem(RequirementItem):
+    """Strict Stage 3 LLM item schema ensuring Part D columns are populated."""
+
+    employer_need_addressed: str = Field(..., min_length=3)
+    evidence_in_jd: str = Field(..., min_length=3)
+    expected_application: str = Field(..., min_length=3)
+
+
 class _LLMStage3Payload(BaseModel):
-    target_sector: str
-    role_summary: str
-    parts_a_to_c_markdown: str
-    part_e_and_conclusions_markdown: str
-    requirements: list[RequirementItem] = Field(..., min_length=1)
+    target_sector: str = Field(..., min_length=1)
+    role_summary: str = Field(..., min_length=1)
+    parts_a_to_c_markdown: str = Field(..., min_length=1)
+    part_e_and_conclusions_markdown: str = Field(..., min_length=1)
+    requirements: list[_LLMRequirementItem] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _reject_blank_sections(self) -> _LLMStage3Payload:
+        for field_name in (
+            "target_sector",
+            "role_summary",
+            "parts_a_to_c_markdown",
+            "part_e_and_conclusions_markdown",
+        ):
+            if not getattr(self, field_name).strip():
+                raise ValueError(f"{field_name} must not be blank.")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -59,7 +80,7 @@ General rules:
 Return structured JSON with ALL 5 required top-level keys (`target_sector`, `role_summary`, `parts_a_to_c_markdown`, `part_e_and_conclusions_markdown`, `requirements`):
 1. `target_sector`: Closest sector from the provided list (or "Other").
 2. `role_summary`: Executive interpretation of what the role actually exists to deliver.
-3. `parts_a_to_c_markdown`: Markdown covering:
+3. `parts_a_to_c_markdown`: Markdown covering ONLY Parts A, B, and C (do NOT include Part D or Part E here):
    - **PART A — Understanding the Employer's Actual Needs**
      - *1. Employer's underlying needs and objectives*: problems to solve, business/scientific drivers, explicit vs. inferred goals.
      - *2. Expected responsibilities and outcomes*: concrete tasks/deliverables/ownership (translate vague phrases like "data-driven decisions" into concrete activities).
@@ -69,11 +90,11 @@ Return structured JSON with ALL 5 required top-level keys (`target_sector`, `rol
    - **PART C — Professional Expectations and Context**
      - *5. Autonomy, responsibility and professional maturity*: independence, problem ambiguity, leadership/mentoring, stakeholder interaction (assessed from evidence, not title alone).
      - *6. Business and organisational context*: sector, users/stakeholders, research vs. product vs. operational focus, regulatory/operational constraints.
-4. `part_e_and_conclusions_markdown`: Markdown covering:
+4. `part_e_and_conclusions_markdown`: Markdown covering ONLY Part E and Key Conclusions (do NOT repeat Part D or Parts A–C here):
    - **PART E — Critical Interpretation**
      - *8. Uncertainties, ambiguities and missing information*: vague requirements, uncontextualised tools, seniority discrepancies, missing info, plus 3–5 targeted questions for the recruiter/hiring manager.
    - **Key Conclusions**: 5–8 central capabilities, core methodological knowledge, expected autonomy, main problems to solve, and top uncertainties.
-5. `requirements`: **PART D — Consolidated Requirements Matrix (`R01..Rn`)** as typed items (rendered into Markdown automatically downstream):
+5. `requirements`: **PART D — Consolidated Requirements Matrix (`R01..Rn`)** as typed items (rendered into Markdown automatically downstream — every field except `explicit_tools` is REQUIRED and must be non-empty):
    - `req_id` (`R01`, `R02`, ...)
    - `requirement_text`: clear, specific description
    - `category`: `"Technical" | "Methodological" | "Analytical" | "Professional" | "Domain-specific"`
@@ -86,6 +107,39 @@ Return structured JSON with ALL 5 required top-level keys (`target_sector`, `rol
    - `confidence`: `"High" | "Medium" | "Low"`
    - `explicit_tools`: concrete tools/languages/platforms named in this requirement (empty list if none)
 """
+
+
+_LEAKED_DE_HEADING_RE = re.compile(
+    r"(?im)^#{1,4}\s*(?:\*\*|__)?\s*(?:PART\s+[DE]\b|Key\s+Conclusions\b)"
+)
+_PART_D_HEADING_RE = re.compile(r"(?im)^#{1,4}\s*(?:\*\*|__)?\s*PART\s+D\b")
+_PART_E_OR_CONCL_RE = re.compile(
+    r"(?im)^#{1,4}\s*(?:\*\*|__)?\s*(?:PART\s+E\b|Key\s+Conclusions\b)"
+)
+
+
+def _sanitize_stage3_sections(parts_a_to_c: str, part_e: str) -> tuple[str, str]:
+    """Ensure Parts A–C never bleed into Part D/E and Part E never repeats Part D."""
+    clean_abc = parts_a_to_c.strip()
+    leaked_match = _LEAKED_DE_HEADING_RE.search(clean_abc)
+    if leaked_match:
+        clean_abc = clean_abc[: leaked_match.start()].strip()
+
+    clean_e = part_e.strip()
+    part_d_match = _PART_D_HEADING_RE.search(clean_e)
+    if part_d_match:
+        after_d = clean_e[part_d_match.end() :]
+        e_match = _PART_E_OR_CONCL_RE.search(after_d)
+        if e_match:
+            clean_e = (
+                clean_e[: part_d_match.start()].strip()
+                + "\n\n"
+                + after_d[e_match.start() :].strip()
+            ).strip()
+        else:
+            clean_e = clean_e[: part_d_match.start()].strip()
+
+    return clean_abc, clean_e
 
 
 def _esc(text: str) -> str:
@@ -155,19 +209,26 @@ class Stage3Analyzer:
 
         system_prompt, user_prompt = self.build_prompt(job)
         payload = self._llm.complete_json(system_prompt, user_prompt, _LLMStage3Payload)
+        clean_abc, clean_e = _sanitize_stage3_sections(
+            payload.parts_a_to_c_markdown,
+            payload.part_e_and_conclusions_markdown,
+        )
         full_markdown = (
             f"### Executive Interpretation\n{payload.role_summary}\n\n"
-            f"{payload.parts_a_to_c_markdown.strip()}\n\n"
+            f"{clean_abc}\n\n"
             f"{render_part_d_table(payload.requirements)}\n\n"
-            f"{payload.part_e_and_conclusions_markdown.strip()}"
+            f"{clean_e}"
         )
+        normalized_reqs = [
+            RequirementItem.model_validate(r.model_dump()) for r in payload.requirements
+        ]
         result = JobAnalysisResult(
             job_key=job.job_key,
             jd_hash=job.jd_hash,
             target_sector=payload.target_sector,
             role_summary=payload.role_summary,
             parts_a_to_e_markdown=full_markdown,
-            requirements=payload.requirements,
+            requirements=normalized_reqs,
         )
         self._store.save_analysis(result, model_name=self._llm.model_name)
         return result
