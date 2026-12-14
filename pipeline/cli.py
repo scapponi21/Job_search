@@ -36,6 +36,7 @@ def _make_llm_client(settings: PipelineSettings, dry_run: bool) -> HttpLLMClient
         temperature=settings.llm_temperature,
         num_ctx=settings.llm_num_ctx,
         num_predict=settings.llm_num_predict,
+        min_interval_seconds=settings.llm_min_interval_seconds,
     )
 
 

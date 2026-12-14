@@ -9,7 +9,11 @@ import numpy as np
 
 from pipeline.reference_loader import load_reference_bundle
 from pipeline.schemas import JobRow
-from pipeline.stage2_biencoder import BiEncoderStage2Scorer, split_semantic_segments
+from pipeline.stage2_biencoder import (
+    BiEncoderStage2Scorer,
+    _format_anchor_label,
+    split_semantic_segments,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 XLSX_PATH = REPO_ROOT / "reference_data" / "Professional_Evidence_Database_Initial.xlsx"
@@ -116,3 +120,15 @@ def test_biencoder_scorer_separates_portal_noise_off_profile_and_match() -> None
     assert results["bi"].gate_status == "PASS"
     assert results["ds"].final_score > results["bi"].final_score
     assert results["bi"].mismatch_penalty > results["ds"].mismatch_penalty
+    assert all("(" in label and not label.endswith("...") for label in results["ds"].matched_skills)
+
+
+def test_format_anchor_label_avoids_midword_and_unclosed_parens() -> None:
+    raw = "Scikit-learn (Pipeline, ColumnTransformer, cross_val_score, calibration)"
+    formatted = _format_anchor_label(raw, max_len=40)
+    assert len(formatted) <= 40
+    assert formatted.endswith("...)")
+    assert "ColumnTransforme" not in formatted
+
+    short = "Python"
+    assert _format_anchor_label(short, max_len=40) == "Python"

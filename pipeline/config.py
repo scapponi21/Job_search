@@ -24,6 +24,7 @@ class PipelineSettings:
     llm_num_ctx: int = 16384
     llm_num_predict: int | None = None
     llm_timeout_seconds: float = 180.0
+    llm_min_interval_seconds: float = 0.0
     min_word_count: int = 100
     chunk_words: int = 130
     chunk_overlap: int = 30
@@ -82,6 +83,8 @@ def get_pipeline_settings(
                 break
 
     raw_num_predict = os.environ.get("JOB_SEARCH_LLM_NUM_PREDICT", "").strip()
+    raw_min_interval = os.environ.get("JOB_SEARCH_LLM_MIN_INTERVAL_SECONDS", "").strip()
+    default_min_interval = 6.0 if provider == "gemini" else 0.0
 
     return PipelineSettings(
         data_dir=resolved_data,
@@ -95,5 +98,8 @@ def get_pipeline_settings(
         llm_num_ctx=int(os.environ.get("JOB_SEARCH_LLM_NUM_CTX", "16384")),
         llm_num_predict=int(raw_num_predict) if raw_num_predict else None,
         llm_timeout_seconds=float(os.environ.get("JOB_SEARCH_LLM_TIMEOUT_SECONDS", "180.0")),
+        llm_min_interval_seconds=(
+            float(raw_min_interval) if raw_min_interval else default_min_interval
+        ),
         min_word_count=int(os.environ.get("JOB_SEARCH_MIN_WORD_COUNT", "100")),
     )

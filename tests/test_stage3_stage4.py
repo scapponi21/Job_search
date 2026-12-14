@@ -311,7 +311,10 @@ def test_http_llm_client_retries_with_validation_feedback_and_ollama_schema(
                     "req_id": "R01",
                     "requirement_text": "Python programming",
                     "category": "Technical",
+                    "employer_need_addressed": "Build reliable data workflows",
+                    "evidence_in_jd": "Strong Python programming skills",
                     "priority": "Essential",
+                    "expected_application": "Develop production Python scripts",
                 }
             ],
         }
@@ -349,7 +352,10 @@ def test_stage3_payload_normalizes_part_e_alias() -> None:
                     "req_id": "R01",
                     "requirement_text": "Python programming",
                     "category": "Technical",
+                    "employer_need_addressed": "Build reliable data workflows",
+                    "evidence_in_jd": "Strong Python programming skills",
                     "priority": "Essential",
+                    "expected_application": "Develop production Python scripts",
                 }
             ],
         }
@@ -462,7 +468,10 @@ def test_gemini_filters_thought_parts_and_retries_429(monkeypatch: pytest.Monkey
                     "req_id": "R01",
                     "requirement_text": "Python programming",
                     "category": "Technical",
+                    "employer_need_addressed": "Build reliable data workflows",
+                    "evidence_in_jd": "Strong Python programming skills",
                     "priority": "Essential",
+                    "expected_application": "Develop production Python scripts",
                 }
             ],
         }
@@ -496,3 +505,237 @@ def test_gemini_filters_thought_parts_and_retries_429(monkeypatch: pytest.Monkey
     assert payload.part_e_and_conclusions_markdown == "Part E and conclusions"
     assert calls == 3
     assert sleeps == [12.0, 10.0]
+
+
+def test_stage3_sanitizes_leaked_part_e_and_requires_part_d_fields() -> None:
+    from pydantic import ValidationError
+
+    from pipeline.stage3_analyzer import _sanitize_stage3_sections
+
+    with pytest.raises(ValidationError):
+        _LLMStage3Payload.model_validate(
+            {
+                "target_sector": "Other",
+                "role_summary": "Summary",
+                "parts_a_to_c_markdown": "Parts A-C",
+                "part_e_and_conclusions_markdown": "   ",
+                "requirements": [
+                    {
+                        "req_id": "R01",
+                        "requirement_text": "Python programming",
+                        "category": "Technical",
+                        "employer_need_addressed": "Build workflows",
+                        "evidence_in_jd": "Python programming",
+                        "priority": "Essential",
+                        "expected_application": "Write Python code",
+                    }
+                ],
+            }
+        )
+
+    clean_abc, clean_e = _sanitize_stage3_sections(
+        "## PART A\nNeeds\n\n## PART E — Critical Interpretation\nLeaked",
+        "## PART D — Matrix\n| R01 |\n\n## PART E — Critical Interpretation\nReal E",
+    )
+    assert "PART E" not in clean_abc
+    assert "PART D" not in clean_e
+    assert clean_e.startswith("## PART E")
+
+
+def test_stage4_auditor_flags_missing_ids_over_rating_and_renders_fallback_projects(
+    tmp_path: Path,
+) -> None:
+    bundle = load_reference_bundle(XLSX_PATH, MD_PATH)
+    store = PipelineStore(tmp_path / "pipeline.duckdb")
+    embedder = _KeywordBagEmbedder()
+
+    analysis = JobAnalysisResult(
+        job_key="linkedin:998",
+        jd_hash="hash-998",
+        target_sector="Product, SaaS, Telecom & Causal DS",
+        role_summary="Senior DS role.",
+        parts_a_to_e_markdown="Parts A-E",
+        requirements=[
+            RequirementItem(
+                req_id="R01",
+                requirement_text="Lead cross-functional product experimentation with SQL.",
+                category="Technical",
+                employer_need_addressed="Drive product decisions",
+                evidence_in_jd="Lead experimentation with SQL",
+                priority="Essential",
+                required_proficiency="Independent design",
+                expected_application="Design and evaluate product tests",
+                explicit_tools=["Tableau"],
+            ),
+        ],
+    )
+
+    missing_ids_payload = LLMStage4Payload(
+        overall_fit_summary="Good analytical alignment overall.",
+        selected_projects=[],
+        mappings=[
+            MappedRequirementOutput(
+                req_id="R01",
+                match_strength="Direct",
+                evidence_ids=[],
+                capability_ids=[],
+                tailored_cv_evidence="Built analytical prototypes.",
+                rationale="No IDs cited and Tableau omitted from do_not_claim.",
+                do_not_claim=[],
+            ),
+        ],
+        global_do_not_claim=[],
+    )
+    mapper = Stage4Mapper(
+        store=store,
+        reference=bundle,
+        embedder=embedder,
+        llm_client=_FakeLLMClient(stage4_payload=missing_ids_payload),
+    )
+    res = mapper.map_analysis(analysis)
+    assert res.audit_passed is False
+    joined = "\n".join(res.audit_violations)
+    assert "must cite at least one Evidence ID" in joined
+    assert "must cite at least one Capability ID" in joined
+    assert "unverified tool 'Tableau' must be listed in do_not_claim" in joined
+    assert res.selected_projects
+    assert "**Selected Portfolio Projects:** None" not in res.markdown_report
+    assert "## Global DO NOT CLAIM Guardrails" in res.markdown_report
+
+    # Verify audit_output rejects "Direct" rating when cited edge is only Transferable/Analogous
+    contexts = mapper.build_join_contexts(analysis.requirements, top_caps_per_req=25)
+    direct_pairs = {
+        (c.evidence_id, c.capability_id)
+        for c in contexts[0].candidates
+        if c.relationship == "Direct"
+    }
+    non_direct_cand = next(
+        (
+            c
+            for c in contexts[0].candidates
+            if c.relationship in {"Transferable", "Analogous"}
+            and (c.evidence_id, c.capability_id) not in direct_pairs
+        ),
+        None,
+    )
+    assert non_direct_cand is not None
+    overrated_payload = LLMStage4Payload(
+        overall_fit_summary="Overrated match.",
+        selected_projects=["CHURN_Causal"],
+        mappings=[
+            MappedRequirementOutput(
+                req_id="R01",
+                match_strength="Direct",
+                evidence_ids=[non_direct_cand.evidence_id],
+                capability_ids=[non_direct_cand.capability_id],
+                tailored_cv_evidence=non_direct_cand.cv_evidence_wording,
+                rationale="Overrated to Direct.",
+                do_not_claim=["Tableau"],
+            )
+        ],
+        global_do_not_claim=["Do not claim Tableau."],
+    )
+    passed, violations = mapper.audit_output(overrated_payload, contexts)
+    assert passed is False
+    assert any("are not 'Direct'" in v for v in violations)
+
+    # Verify Stage 4 prompt deduplicates evidence into evidence_catalog
+    _, prompt_usr = mapper.build_prompt(analysis, contexts, [])
+    assert '"evidence_catalog":' in prompt_usr
+
+    store.close()
+
+
+def test_http_llm_client_reports_actionable_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_post(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    client = HttpLLMClient(
+        provider="ollama",
+        model_name="qwen2.5:14b-instruct",
+        api_key="",
+        timeout_seconds=180.0,
+        max_retries=0,
+    )
+    with pytest.raises(RuntimeError, match="ReadTimeout after 180.0s"):
+        client.complete_json("sys", "usr", _LLMStage3Payload)
+
+
+def test_gemini_429_parses_json_retry_delay_and_paces_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import time
+
+    sleeps: list[float] = []
+    calls = 0
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    def fake_post(url: str, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        req = httpx.Request("POST", url)
+        if calls == 1:
+            return httpx.Response(
+                429,
+                request=req,
+                json={
+                    "error": {
+                        "code": 429,
+                        "message": "Quota exceeded",
+                        "details": [{"retryDelay": "23s"}],
+                    }
+                },
+            )
+        complete = {
+            "target_sector": "Other",
+            "role_summary": "Summary",
+            "parts_a_to_c_markdown": "Parts A-C",
+            "part_e_and_conclusions_markdown": "Part E and conclusions",
+            "requirements": [
+                {
+                    "req_id": "R01",
+                    "requirement_text": "Python programming",
+                    "category": "Technical",
+                    "employer_need_addressed": "Build workflows",
+                    "evidence_in_jd": "Python programming",
+                    "priority": "Essential",
+                    "expected_application": "Write Python code",
+                }
+            ],
+        }
+        return httpx.Response(
+            200,
+            request=req,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(complete)}]}}]},
+        )
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    client = HttpLLMClient(
+        provider="gemini",
+        model_name="gemini-3.8-flash",
+        api_key="gem-test-key",
+        max_retries=1,
+        min_interval_seconds=6.0,
+    )
+    client.complete_json("sys", "usr", _LLMStage3Payload)
+    client.complete_json("sys", "usr", _LLMStage3Payload)
+    assert sleeps[0] == 24.0  # 23s retryDelay + 1s buffer
+    assert sleeps[1] == 6.0   # inter-request pacing before second call
+
+    # Exhausted 429 includes response detail
+    always_429 = HttpLLMClient(
+        provider="gemini",
+        model_name="gemini-3.8-flash",
+        api_key="gem-test-key",
+        max_retries=0,
+    )
+    calls = 0
+    with pytest.raises(RuntimeError, match="Quota exceeded"):
+        always_429.complete_json("sys", "usr", _LLMStage3Payload)

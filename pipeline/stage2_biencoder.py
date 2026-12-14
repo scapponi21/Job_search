@@ -80,6 +80,22 @@ def split_semantic_segments(
     return segments or ([text.strip()] if text.strip() else [])
 
 
+def _format_anchor_label(text: str, max_len: int = 64) -> str:
+    """Shorten an anchor label cleanly at a word boundary without dangling brackets."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cutoff = max_len - 3
+    head = cleaned[:cutoff]
+    last_space = head.rfind(" ")
+    if last_space >= max_len // 2:
+        head = head[:last_space]
+    head = head.rstrip(" ,;:-(")
+    if head.count("(") > head.count(")"):
+        return f"{head}...)"
+    return f"{head}..."
+
+
 class BiEncoderStage2Scorer:
     """Pure semantic Stage 2 scorer using a Bi-Encoder (e.g. BAAI/bge-small-en-v1.5).
 
@@ -112,6 +128,12 @@ class BiEncoderStage2Scorer:
         ]
         self._skill_texts = list(reference.ground_truth.verified_skills_raw) + [
             f"{p.title}: {p.aim}" for p in reference.ground_truth.projects.values()
+        ]
+        self._skill_labels = [
+            _format_anchor_label(s) for s in reference.ground_truth.verified_skills_raw
+        ] + [
+            _format_anchor_label(f"Project: {p.title}")
+            for p in reference.ground_truth.projects.values()
         ]
 
         self._cap_vecs: np.ndarray | None = None
@@ -213,7 +235,7 @@ class BiEncoderStage2Scorer:
         per_skill_max = skill_sims.max(axis=0)
         top_skill_idx = np.argsort(per_skill_max)[::-1][:5]
         matched_anchors = [
-            f"{self._skill_texts[i][:40]} ({per_skill_max[i]:.2f})"
+            f"{self._skill_labels[i]} ({per_skill_max[i]:.2f})"
             for i in top_skill_idx
             if per_skill_max[i] >= self._skill_match_threshold
         ]

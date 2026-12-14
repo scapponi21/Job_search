@@ -45,6 +45,24 @@ _PLACEHOLDER_KEYS = {"...", "your-api-key", "YOUR_API_KEY", "sk-..."}
 _LOCAL_NO_AUTH_PROVIDERS = {"ollama", "openai_local"}
 
 
+def _extract_retry_delay_seconds(resp: httpx.Response) -> float | None:
+    """Extract retry delay from Retry-After header or Gemini JSON RetryInfo."""
+    retry_after_hdr = resp.headers.get("Retry-After", "").strip()
+    if retry_after_hdr:
+        try:
+            return float(retry_after_hdr)
+        except ValueError:
+            pass
+    body_text = resp.text or ""
+    match = re.search(r'"retryDelay"\s*:\s*"([0-9]+(?:\.[0-9]+)?)s"', body_text)
+    if match:
+        return float(match.group(1)) + 1.0
+    text_match = re.search(r"retry in\s+([0-9]+(?:\.[0-9]+)?)s", body_text, re.IGNORECASE)
+    if text_match:
+        return float(text_match.group(1)) + 1.0
+    return None
+
+
 class HttpLLMClient:
     """HTTP JSON-mode client supporting OpenAI-compatible, Anthropic, and Gemini APIs."""
 
@@ -59,6 +77,7 @@ class HttpLLMClient:
         temperature: float = 0.1,
         num_ctx: int = 16384,
         num_predict: int | None = None,
+        min_interval_seconds: float = 0.0,
     ) -> None:
         self.provider = provider.lower().strip()
         self.model_name = model_name.strip()
@@ -70,6 +89,8 @@ class HttpLLMClient:
         self.temperature = temperature
         self.num_ctx = num_ctx
         self.num_predict = num_predict
+        self.min_interval_seconds = max(0.0, min_interval_seconds)
+        self._last_request_at: float | None = None
 
     def complete_json(
         self,
@@ -98,11 +119,17 @@ class HttpLLMClient:
         for attempt in range(self.max_retries + 1):
             raw_text = ""
             try:
+                if self._last_request_at is not None and self.min_interval_seconds > 0.0:
+                    elapsed = time.monotonic() - self._last_request_at
+                    if elapsed < self.min_interval_seconds:
+                        time.sleep(self.min_interval_seconds - elapsed)
+                self._last_request_at = time.monotonic()
                 raw_text = self._dispatch(enriched_system, messages, response_schema=schema_dict)
                 cleaned = _strip_json_fences(raw_text)
                 return response_model.model_validate_json(cleaned)
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
+                detail = exc.response.text.strip()[:400]
                 if status in {400, 401, 403, 404}:
                     hint = ""
                     if status == 401:
@@ -110,19 +137,21 @@ class HttpLLMClient:
                             f" Check that your API key matches provider='{self.provider}' "
                             f"and model='{self.model_name}' (set JOB_SEARCH_LLM_PROVIDER accordingly)."
                         )
+                    detail_suffix = f" Response: {detail}" if detail else ""
                     raise RuntimeError(
-                        f"LLM HTTP {status} from {self.provider} ({exc.request.url}).{hint}"
+                        f"LLM HTTP {status} from {self.provider} ({exc.request.url}).{hint}{detail_suffix}"
                     ) from exc
-                last_err = exc
+                last_err = RuntimeError(f"{exc} | {detail}") if detail else exc
                 if attempt < self.max_retries:
                     if status in {429, 500, 502, 503, 504}:
-                        retry_after_hdr = exc.response.headers.get("Retry-After", "").strip()
-                        default_delay = 15.0 * (attempt + 1) if status == 429 else 5.0 * (2**attempt)
-                        try:
-                            delay = float(retry_after_hdr) if retry_after_hdr else default_delay
-                        except ValueError:
-                            delay = default_delay
-                        time.sleep(min(60.0, max(1.0, delay)))
+                        parsed_delay = _extract_retry_delay_seconds(exc.response)
+                        if parsed_delay is not None:
+                            delay = min(120.0, max(1.0, parsed_delay))
+                        elif status == 429:
+                            delay = min(90.0, 20.0 * (attempt + 1))
+                        else:
+                            delay = min(60.0, 5.0 * (2**attempt))
+                        time.sleep(delay)
                     else:
                         time.sleep(1.5 * (attempt + 1))
             except httpx.ConnectError as exc:
@@ -131,6 +160,15 @@ class HttpLLMClient:
                     "If using Ollama, verify it is installed and running (`ollama serve`), "
                     "or switch JOB_SEARCH_LLM_PROVIDER to gemini/openai/anthropic with an API key."
                 ) from exc
+            except httpx.TimeoutException as exc:
+                last_err = RuntimeError(
+                    f"{type(exc).__name__} after {self.timeout_seconds}s waiting for "
+                    f"{self.provider} (model='{self.model_name}'). "
+                    "Increase timeout via `--timeout` / `JOB_SEARCH_LLM_TIMEOUT_SECONDS` "
+                    "or use a faster model / smaller `--top`."
+                )
+                if attempt < self.max_retries:
+                    time.sleep(2.0 * (attempt + 1))
             except ValueError as exc:
                 last_err = exc
                 if attempt < self.max_retries:

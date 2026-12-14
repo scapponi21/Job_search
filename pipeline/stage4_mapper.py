@@ -62,11 +62,12 @@ STAGE4_SYSTEM_PROMPT = """You are a strict, honest CV evidence mapper.
 Map each job requirement (R01..Rn) ONLY to the retrieved candidate evidence records (E001..E027) and capabilities (C001..C025) provided in the context.
 
 MANDATORY GUARDRAILS:
-1. NEVER invent evidence IDs, metrics, dates, titles, or tools. Only cite `E0xx` / `C0xx` present in that requirement's `candidates` list.
+1. NEVER invent evidence IDs, metrics, dates, titles, or tools. Every non-Gap mapping MUST cite at least one `E0xx` in `evidence_ids` and at least one `C0xx` in `capability_ids` from that requirement's `candidates` list.
 2. Any tool marked `UNVERIFIED_DO_NOT_CLAIM` MUST NOT be claimed in `tailored_cv_evidence` and MUST appear in `do_not_claim`.
-3. Respect every `Boundaries / limitations`, `Caution`, and `Scope Boundary (DO NOT CLAIM)` rule verbatim.
-4. If the only candidate edge is `Not mapped` or evidence does not honestly satisfy a requirement, set `match_strength` to `"Gap"`, leave `evidence_ids` empty, and explain the gap honestly.
-5. Keep `tailored_cv_evidence` grounded in `cv_evidence_wording` and verified Section 6 project facts.
+3. Respect every `Boundaries / limitations`, `Caution`, and `Scope Boundary (DO NOT CLAIM)` rule verbatim, and carry relevant cautions/limitations into `do_not_claim`.
+4. Do NOT rate a requirement `"Direct"` unless at least one cited candidate edge has `relationship == "Direct"` and the scope genuinely matches (e.g. batch/prototype work is NOT production deployment or team leadership — use `"Transferable"` or `"Analogous"` instead).
+5. If the only candidate edge is `Not mapped` or evidence does not honestly satisfy a requirement, set `match_strength` to `"Gap"`, leave `evidence_ids` empty, and explain the gap honestly.
+6. Keep `tailored_cv_evidence` grounded in `cv_evidence_wording` and verified Section 6 project facts. Always populate `selected_projects` from `selected_projects_ground_truth` and `global_do_not_claim` from their `scope_boundary_do_not_claim` rules.
 """
 
 
@@ -232,17 +233,59 @@ class Stage4Mapper:
         projects: list[ProjectFactBlock],
     ) -> tuple[str, str]:
         """Build (system_prompt, user_prompt) for Stage 4 LLM Call 2."""
+        # Deduplicate repeated Evidence metadata across requirements to keep token usage low
+        evidence_catalog: dict[str, dict[str, str]] = {}
+        compact_reqs: list[dict[str, object]] = []
+        for ctx in contexts:
+            compact_cands: list[dict[str, str]] = []
+            for cand in ctx.candidates:
+                if cand.evidence_id not in evidence_catalog:
+                    ev_entry = {
+                        "evidence_strength": cand.evidence_strength,
+                        "status": cand.status,
+                        "cv_evidence_wording": cand.cv_evidence_wording,
+                    }
+                    if cand.boundaries_limitations:
+                        ev_entry["boundaries_limitations"] = cand.boundaries_limitations
+                    if cand.verification_needed:
+                        ev_entry["verification_needed"] = cand.verification_needed
+                    evidence_catalog[cand.evidence_id] = ev_entry
+
+                edge_entry: dict[str, str] = {
+                    "evidence_id": cand.evidence_id,
+                    "capability_id": cand.capability_id,
+                    "capability_name": cand.capability_name,
+                    "relationship": cand.relationship,
+                    "why_supports": cand.why_supports,
+                }
+                if cand.caution:
+                    edge_entry["caution"] = cand.caution
+                compact_cands.append(edge_entry)
+
+            req_entry: dict[str, object] = {
+                "req_id": ctx.req_id,
+                "requirement_text": ctx.requirement_text,
+                "priority": ctx.priority,
+                "required_proficiency": ctx.required_proficiency,
+                "candidates": compact_cands,
+            }
+            if ctx.tool_checks:
+                req_entry["tool_checks"] = [t.model_dump() for t in ctx.tool_checks]
+            compact_reqs.append(req_entry)
+
         payload = {
             "job_key": analysis.job_key,
             "target_sector": analysis.target_sector,
             "role_summary": analysis.role_summary,
-            "requirements_with_joined_evidence": [c.model_dump() for c in contexts],
+            "evidence_catalog": evidence_catalog,
+            "requirements_with_joined_evidence": compact_reqs,
             "selected_projects_ground_truth": [p.model_dump() for p in projects],
             "unresolved_cv_placeholders": self._ref.ground_truth.unresolved_placeholders,
         }
         user_prompt = (
-            "Map each requirement (R01..Rn) strictly using the deterministic join context below.\n\n"
-            + json.dumps(payload, indent=2)
+            "Map each requirement (R01..Rn) strictly using the deterministic join context below "
+            "(full evidence wording & boundaries are in `evidence_catalog` keyed by `evidence_id`).\n\n"
+            + json.dumps(payload, separators=(",", ":"))
         )
         return STAGE4_SYSTEM_PROMPT, user_prompt
 
@@ -261,11 +304,32 @@ class Stage4Mapper:
                 violations.append(f"Unknown req_id '{mapping.req_id}' returned by LLM.")
                 continue
 
-            allowed_ev_ids = {
-                cand.evidence_id
-                for cand in ctx.candidates
-                if cand.relationship != "Not mapped"
-            }
+            allowed_candidates = [
+                cand for cand in ctx.candidates if cand.relationship != "Not mapped"
+            ]
+            allowed_ev_ids = {cand.evidence_id for cand in allowed_candidates}
+            allowed_cap_ids = {cand.capability_id for cand in allowed_candidates}
+            unverified_tools = [
+                t.tool_name
+                for t in ctx.tool_checks
+                if t.status == "UNVERIFIED_DO_NOT_CLAIM"
+            ]
+
+            if mapping.match_strength == "Gap":
+                if mapping.evidence_ids:
+                    violations.append(
+                        f"{mapping.req_id}: match_strength='Gap' must have empty evidence_ids."
+                    )
+            else:
+                if not mapping.evidence_ids:
+                    violations.append(
+                        f"{mapping.req_id}: match_strength='{mapping.match_strength}' must cite at least one Evidence ID from candidates (or be marked 'Gap')."
+                    )
+                if not mapping.capability_ids:
+                    violations.append(
+                        f"{mapping.req_id}: match_strength='{mapping.match_strength}' must cite at least one Capability ID from candidates."
+                    )
+
             for eid in mapping.evidence_ids:
                 if eid not in self._ref.evidences:
                     violations.append(f"{mapping.req_id}: non-existent Evidence ID '{eid}'.")
@@ -277,13 +341,36 @@ class Stage4Mapper:
             for cid in mapping.capability_ids:
                 if cid not in self._ref.capabilities:
                     violations.append(f"{mapping.req_id}: non-existent Capability ID '{cid}'.")
+                elif allowed_cap_ids and cid not in allowed_cap_ids:
+                    violations.append(
+                        f"{mapping.req_id}: cited Capability ID '{cid}' was not an allowed candidate in the deterministic join."
+                    )
+
+            if mapping.match_strength == "Direct" and mapping.evidence_ids:
+                cited_edges = [
+                    cand
+                    for cand in allowed_candidates
+                    if cand.evidence_id in mapping.evidence_ids
+                    and (
+                        not mapping.capability_ids
+                        or cand.capability_id in mapping.capability_ids
+                    )
+                ]
+                if cited_edges and not any(c.relationship == "Direct" for c in cited_edges):
+                    violations.append(
+                        f"{mapping.req_id}: rated 'Direct' but cited Evidence-Capability edges "
+                        f"({', '.join(mapping.evidence_ids)}) are not 'Direct' in the Evidence-Capability Map."
+                    )
+
+            dnc_text = " ".join(mapping.do_not_claim).lower()
+            for tool in unverified_tools:
+                pattern = re.compile(rf"(?<!\w){re.escape(tool.lower())}(?!\w)")
+                if not pattern.search(dnc_text):
+                    violations.append(
+                        f"{mapping.req_id}: unverified tool '{tool}' must be listed in do_not_claim."
+                    )
 
             if mapping.match_strength != "Gap":
-                unverified_tools = [
-                    t.tool_name
-                    for t in ctx.tool_checks
-                    if t.status == "UNVERIFIED_DO_NOT_CLAIM"
-                ]
                 lower_claim = mapping.tailored_cv_evidence.lower()
                 for tool in unverified_tools:
                     # Only flag if tool name appears as an affirmative claim outside explicit negation
@@ -313,8 +400,18 @@ class Stage4Mapper:
         payload: LLMStage4Payload,
         audit_passed: bool,
         audit_violations: list[str],
+        selected_projects: list[str] | None = None,
+        global_do_not_claim: list[str] | None = None,
     ) -> str:
         """Render an actionable Markdown dossier combining Stages 2, 3, and 4."""
+        display_projects = (
+            selected_projects if selected_projects is not None else payload.selected_projects
+        )
+        display_global_dnc = (
+            global_do_not_claim
+            if global_do_not_claim is not None
+            else payload.global_do_not_claim
+        )
         lines: list[str] = [
             f"# Job Intelligence Dossier: {analysis.job_key}",
             "",
@@ -335,7 +432,7 @@ class Stage4Mapper:
                 "## Overall Fit Summary",
                 payload.overall_fit_summary,
                 "",
-                f"**Selected Portfolio Projects:** {', '.join(payload.selected_projects) or 'None'}",
+                f"**Selected Portfolio Projects:** {', '.join(display_projects) or 'None'}",
                 "",
                 "## Stage 3: Job Advert Analysis (Parts A–E)",
                 analysis.parts_a_to_e_markdown,
@@ -352,9 +449,9 @@ class Stage4Mapper:
             cv_text = m.tailored_cv_evidence.replace("|", "\\|").replace("\n", " ")
             lines.append(f"| {m.req_id} | {m.match_strength} | {evs} | {cv_text} | {dnc} |")
 
-        if payload.global_do_not_claim:
+        if display_global_dnc:
             lines.extend(["", "## Global DO NOT CLAIM Guardrails"])
-            lines.extend(f"- {item}" for item in payload.global_do_not_claim)
+            lines.extend(f"- {item}" for item in display_global_dnc)
 
         if self._ref.ground_truth.unresolved_placeholders:
             lines.extend(["", "## CV Ground-Truth Placeholders to Fill Before Submitting"])
@@ -390,6 +487,13 @@ class Stage4Mapper:
         llm_payload = self._llm.complete_json(system_prompt, user_prompt, LLMStage4Payload)
         audit_passed, audit_violations = self.audit_output(llm_payload, contexts)
 
+        resolved_projects = llm_payload.selected_projects or [p.project_id for p in projects]
+        resolved_global_dnc = list(llm_payload.global_do_not_claim) or [
+            f"{p.project_id}: {p.scope_boundary_do_not_claim}"
+            for p in projects
+            if p.scope_boundary_do_not_claim
+        ]
+
         markdown_report = self.render_markdown_report(
             analysis=analysis,
             score=score,
@@ -397,6 +501,8 @@ class Stage4Mapper:
             payload=llm_payload,
             audit_passed=audit_passed,
             audit_violations=audit_violations,
+            selected_projects=resolved_projects,
+            global_do_not_claim=resolved_global_dnc,
         )
 
         result = Stage4MappingResult(
@@ -404,10 +510,10 @@ class Stage4Mapper:
             jd_hash=analysis.jd_hash,
             model_name=self._llm.model_name,
             target_sector=analysis.target_sector,
-            selected_projects=llm_payload.selected_projects or [p.project_id for p in projects],
+            selected_projects=resolved_projects,
             overall_fit_summary=llm_payload.overall_fit_summary,
             mappings=llm_payload.mappings,
-            global_do_not_claim=llm_payload.global_do_not_claim,
+            global_do_not_claim=resolved_global_dnc,
             audit_passed=audit_passed,
             audit_violations=audit_violations,
             markdown_report=markdown_report,
