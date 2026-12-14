@@ -430,3 +430,69 @@ def test_config_and_cli_override_llm_options(
         "num_predict": 2048,
         "timeout": 90.0,
     }
+
+
+def test_gemini_filters_thought_parts_and_retries_429(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import time
+
+    sleeps: list[float] = []
+    calls = 0
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    def fake_post(url: str, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        assert "key=" not in url
+        assert kwargs["headers"]["x-goog-api-key"] == "gem-test-key"
+        req = httpx.Request("POST", url)
+        if calls == 1:
+            return httpx.Response(429, request=req, headers={"Retry-After": "12"})
+        if calls == 2:
+            return httpx.Response(503, request=req)
+        complete = {
+            "target_sector": "Other",
+            "role_summary": "Summary",
+            "parts_a_to_c_markdown": "Parts A-C",
+            "part_e_and_conclusions_markdown": "Part E and conclusions",
+            "requirements": [
+                {
+                    "req_id": "R01",
+                    "requirement_text": "Python programming",
+                    "category": "Technical",
+                    "priority": "Essential",
+                }
+            ],
+        }
+        return httpx.Response(
+            200,
+            request=req,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Internal reasoning before JSON"},
+                                {"thought": False, "text": json.dumps(complete)},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    client = HttpLLMClient(
+        provider="gemini",
+        model_name="gemini-3.8-flash",
+        api_key="gem-test-key",
+        max_retries=2,
+    )
+    payload = client.complete_json("sys", "usr", _LLMStage3Payload)
+    assert payload.part_e_and_conclusions_markdown == "Part E and conclusions"
+    assert calls == 3
+    assert sleeps == [12.0, 10.0]

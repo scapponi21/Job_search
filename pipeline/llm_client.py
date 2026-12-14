@@ -55,7 +55,7 @@ class HttpLLMClient:
         api_key: str,
         base_url: str = "",
         timeout_seconds: float = 180.0,
-        max_retries: int = 2,
+        max_retries: int = 3,
         temperature: float = 0.1,
         num_ctx: int = 16384,
         num_predict: int | None = None,
@@ -115,7 +115,16 @@ class HttpLLMClient:
                     ) from exc
                 last_err = exc
                 if attempt < self.max_retries:
-                    time.sleep(1.5 * (attempt + 1))
+                    if status in {429, 500, 502, 503, 504}:
+                        retry_after_hdr = exc.response.headers.get("Retry-After", "").strip()
+                        default_delay = 15.0 * (attempt + 1) if status == 429 else 5.0 * (2**attempt)
+                        try:
+                            delay = float(retry_after_hdr) if retry_after_hdr else default_delay
+                        except ValueError:
+                            delay = default_delay
+                        time.sleep(min(60.0, max(1.0, delay)))
+                    else:
+                        time.sleep(1.5 * (attempt + 1))
             except httpx.ConnectError as exc:
                 raise RuntimeError(
                     f"Could not connect to {self.provider} at {exc.request.url}. "
@@ -206,7 +215,11 @@ class HttpLLMClient:
 
         if self.provider == "gemini":
             base = self.base_url or "https://generativelanguage.googleapis.com/v1beta"
-            url = f"{base}/models/{self.model_name}:generateContent?key={self.api_key}"
+            url = f"{base}/models/{self.model_name}:generateContent"
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            }
             contents = [
                 {
                     "role": "model" if msg["role"] == "assistant" else "user",
@@ -222,10 +235,16 @@ class HttpLLMClient:
                     "responseMimeType": "application/json",
                 },
             }
-            resp = httpx.post(url, json=body, timeout=self.timeout_seconds)
+            resp = httpx.post(url, headers=headers, json=body, timeout=self.timeout_seconds)
             resp.raise_for_status()
             data = resp.json()
-            return str(data["candidates"][0]["content"]["parts"][0]["text"])
+            parts = data["candidates"][0]["content"]["parts"]
+            answer_parts = [
+                str(p["text"])
+                for p in parts
+                if not p.get("thought") and "text" in p
+            ]
+            return answer_parts[-1] if answer_parts else str(parts[0]["text"])
 
         if self.provider == "anthropic":
             base = self.base_url or "https://api.anthropic.com/v1"
