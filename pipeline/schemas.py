@@ -236,7 +236,9 @@ class RequirementJoinContext(BaseModel):
     priority: Literal["Essential", "Important", "Desirable", "Uncertain"]
     explicitness: str = "Explicit"
     required_proficiency: str = "Practical implementation"
+    employer_need_addressed: str = ""
     evidence_in_jd: str = ""
+    expected_application: str = ""
     tool_checks: list[ToolVerification]
     candidates: list[JoinedEvidenceCandidate]
 

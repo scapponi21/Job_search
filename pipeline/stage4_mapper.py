@@ -155,7 +155,7 @@ class Stage4Mapper:
     ) -> list[RequirementJoinContext]:
         """Deterministically join R01..Rn -> C001..C025 -> Evidence-Capability Map -> E001..E027."""
         req_texts = [
-            f"{r.requirement_text} {' '.join(r.explicit_tools)}".strip()
+            f"{r.requirement_text} {r.expected_application} {r.employer_need_addressed} {' '.join(r.explicit_tools)}".strip()
             for r in requirements
         ]
         req_vecs = self._embedder.embed(req_texts)
@@ -169,7 +169,12 @@ class Stage4Mapper:
                 self._ref.all_claimable_skill_aliases,
             )
 
-            req_tokens = set(re.findall(r"[a-z0-9_+-]{3,}", req.requirement_text.lower()))
+            req_tokens = set(
+                re.findall(
+                    r"[a-z0-9_+-]{3,}",
+                    f"{req.requirement_text} {req.expected_application}".lower(),
+                )
+            )
             scored_caps: list[tuple[float, str]] = []
             for c_idx, cid in enumerate(self._cap_ids):
                 cap = self._ref.capabilities[cid]
@@ -219,7 +224,9 @@ class Stage4Mapper:
                     priority=req.priority,
                     explicitness=req.explicitness,
                     required_proficiency=req.required_proficiency,
+                    employer_need_addressed=req.employer_need_addressed,
                     evidence_in_jd=req.evidence_in_jd,
+                    expected_application=req.expected_application,
                     tool_checks=tool_checks,
                     candidates=candidates,
                 )
@@ -269,6 +276,10 @@ class Stage4Mapper:
                 "required_proficiency": ctx.required_proficiency,
                 "candidates": compact_cands,
             }
+            if ctx.employer_need_addressed:
+                req_entry["employer_need_addressed"] = ctx.employer_need_addressed
+            if ctx.expected_application:
+                req_entry["expected_application"] = ctx.expected_application
             if ctx.tool_checks:
                 req_entry["tool_checks"] = [t.model_dump() for t in ctx.tool_checks]
             compact_reqs.append(req_entry)

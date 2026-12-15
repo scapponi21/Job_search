@@ -639,9 +639,11 @@ def test_stage4_auditor_flags_missing_ids_over_rating_and_renders_fallback_proje
     assert passed is False
     assert any("are not 'Direct'" in v for v in violations)
 
-    # Verify Stage 4 prompt deduplicates evidence into evidence_catalog
+    # Verify Stage 4 prompt deduplicates evidence into evidence_catalog and forwards unpacked Stage 3 context
     _, prompt_usr = mapper.build_prompt(analysis, contexts, [])
     assert '"evidence_catalog":' in prompt_usr
+    assert '"employer_need_addressed":"Drive product decisions"' in prompt_usr
+    assert '"expected_application":"Design and evaluate product tests"' in prompt_usr
 
     store.close()
 
